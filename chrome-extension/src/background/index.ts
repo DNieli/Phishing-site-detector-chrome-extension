@@ -4,6 +4,8 @@ const OPENPHISH_FEED_URL = "https://openphish.com/feed.txt";
 const OPENPHISH_CACHE_KEY = "openphish_feed";
 const OPENPHISH_TS_KEY = "openphish_ts";
 const OPENPHISH_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const CONTEXT_MENU_ID = "scan-url-for-phishing";
+const CONTEXT_SCAN_STORAGE_KEY = "contextMenuScan";
 
 interface PopupVirusTotalState {
   status: "available" | "pending" | "missing_key" | "quota_limited" | "error";
@@ -17,6 +19,7 @@ interface PopupVirusTotalState {
 
 interface PopupPayload {
   type: "PHISHING_REPORT";
+  rawUrl: string;
   url: string;
   score: number;
   vt: PopupVirusTotalState;
@@ -30,7 +33,13 @@ interface RefreshPhishingReportMessage {
   url: string;
 }
 
-const activeScanUrls = new Set<string>();
+interface ContextMenuScanState {
+  createdAt: number;
+  rawUrl: string;
+  payload: PopupPayload;
+}
+
+const activeScanPromises = new Map<string, Promise<PopupPayload | null>>();
 
 // Fetch and update the OpenPhish feed
 async function updateOpenPhishFeed(): Promise<Set<string>> {
@@ -99,6 +108,38 @@ function isScannableUrl(rawUrl: string) {
   }
 }
 
+function normalizeDirectScannableUrl(rawUrl: string | undefined) {
+  if (!rawUrl) return null;
+
+  const candidate = rawUrl.trim();
+  return isScannableUrl(candidate) ? candidate : null;
+}
+
+function normalizeSelectedUrl(selectionText: string | undefined) {
+  if (!selectionText) return null;
+
+  const match = selectionText
+    .trim()
+    .match(/https?:\/\/[^\s<>"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s<>"']*)?/i);
+
+  if (!match) return null;
+
+  const selectedUrl = match[0].replace(/[),.;!?]+$/g, "");
+  const candidate = /^https?:\/\//i.test(selectedUrl)
+    ? selectedUrl
+    : `https://${selectedUrl}`;
+
+  return isScannableUrl(candidate) ? candidate : null;
+}
+
+function resolveContextMenuScanUrl(info: chrome.contextMenus.OnClickData) {
+  return (
+    normalizeDirectScannableUrl(info.linkUrl) ??
+    normalizeSelectedUrl(info.selectionText) ??
+    normalizeDirectScannableUrl(info.pageUrl)
+  );
+}
+
 // map VirusTotal stats -> 0..100
 function calculateVTScore(stats: {
   harmless?: number;
@@ -149,19 +190,16 @@ function extractHostname(raw: string): string {
 }
 
 function showPhishingNotification(url: string, score: number) {
-    chrome.notifications.create({
-        type: "basic",
-        iconUrl: chrome.runtime.getURL("icons/icon128.png"),
-        title: "Malicious Website potentially detected",
-        message: `URL: ${deFangUrl(url)}\nRisk Score: ${score}`
-    })
+  chrome.notifications.create({
+    type: "basic",
+    iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+    title: "Malicious Website potentially detected",
+    message: `URL: ${deFangUrl(url)}\nRisk Score: ${score}`,
+  });
 }
 
-async function scanUrl(rawUrl: string) {
-  if (!isScannableUrl(rawUrl)) return;
-  if (activeScanUrls.has(rawUrl)) return;
-
-  activeScanUrls.add(rawUrl);
+async function performScanUrl(rawUrl: string): Promise<PopupPayload | null> {
+  if (!isScannableUrl(rawUrl)) return null;
 
   try {
     const result = await checkDomainForPhishing(rawUrl);
@@ -177,6 +215,7 @@ async function scanUrl(rawUrl: string) {
 
     const payload: PopupPayload = {
       type: "PHISHING_REPORT",
+      rawUrl,
       url: displayUrl,
       score: finalScore,
       vt: {
@@ -196,22 +235,83 @@ async function scanUrl(rawUrl: string) {
     await chrome.storage.local.set({
       lastScore: finalScore,
       lastUrl: displayUrl,
+      lastRawUrl: rawUrl,
       lastVT: payload.vt,
       lastOpenPhish: payload.openphish,
     });
 
     chrome.runtime.sendMessage(payload);
+    return payload;
   } catch (error) {
     console.error("Error checking domain:", error);
-  } finally {
-    activeScanUrls.delete(rawUrl);
+    return null;
   }
 }
+
+function scanUrl(rawUrl: string): Promise<PopupPayload | null> {
+  if (!isScannableUrl(rawUrl)) return Promise.resolve(null);
+
+  const activeScan = activeScanPromises.get(rawUrl);
+  if (activeScan) return activeScan;
+
+  const scanPromise = performScanUrl(rawUrl).finally(() => {
+    activeScanPromises.delete(rawUrl);
+  });
+
+  activeScanPromises.set(rawUrl, scanPromise);
+  return scanPromise;
+}
+
+function registerContextMenu() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_ID,
+      title: "Scan URL for phishing",
+      contexts: ["link", "selection", "page"],
+    });
+  });
+}
+
+async function scanContextMenuUrl(rawUrl: string) {
+  const payload = await scanUrl(rawUrl);
+  if (!payload) return;
+
+  const contextScan: ContextMenuScanState = {
+    createdAt: Date.now(),
+    rawUrl,
+    payload,
+  };
+
+  await chrome.storage.local.set({
+    [CONTEXT_SCAN_STORAGE_KEY]: contextScan,
+  });
+
+  try {
+    await chrome.action.openPopup();
+  } catch (error) {
+    console.error("Failed to open phishing scan popup:", error);
+  }
+}
+
+registerContextMenu();
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   if (changeInfo.status === "complete" && tab.url) {
     await scanUrl(tab.url);
   }
+});
+
+chrome.contextMenus.onClicked.addListener((info) => {
+  if (info.menuItemId !== CONTEXT_MENU_ID) {
+    return;
+  }
+
+  const targetUrl = resolveContextMenuScanUrl(info);
+  if (!targetUrl) {
+    return;
+  }
+
+  void scanContextMenuUrl(targetUrl);
 });
 
 chrome.runtime.onMessage.addListener((message: RefreshPhishingReportMessage) => {

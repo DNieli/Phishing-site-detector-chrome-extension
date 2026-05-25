@@ -7,7 +7,8 @@
     "tabs",
     "activeTab",
     "storage",
-    "notifications"
+    "notifications",
+    "contextMenus"
   ],
   "host_permissions": [
     "https://www.virustotal.com/*",
