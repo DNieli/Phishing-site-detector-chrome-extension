@@ -1,7 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "../global.css";
 import { ScoreCircle } from "./components/ScoreCircle";
 import type { VirusTotalCheckResult, VirusTotalStats } from "../utils/urlChecker";
+
+const CONTEXT_SCAN_STORAGE_KEY = "contextMenuScan";
+const CONTEXT_SCAN_TTL_MS = 60 * 1000;
 
 type PopupVirusTotalState = Pick<
   VirusTotalCheckResult,
@@ -22,6 +25,7 @@ interface PopupDetails {
 interface PhishingReportMessage {
   type: string;
   score: number;
+  rawUrl?: string;
   url: string;
   vt: PopupVirusTotalState;
   openphish: {
@@ -29,26 +33,77 @@ interface PhishingReportMessage {
   };
 }
 
+interface ContextMenuScanState {
+  createdAt: number;
+  rawUrl: string;
+  payload: PhishingReportMessage;
+}
+
 export const Popup = () => {
   const [score, setScore] = useState(0);
   const [details, setDetails] = useState<PopupDetails | null>(null);
+  const refreshUrlRef = useRef<string | null>(null);
+
+  const requestRefresh = useCallback((overrideUrl?: string | null) => {
+    if (overrideUrl) {
+      chrome.runtime.sendMessage({
+        type: "REFRESH_PHISHING_REPORT",
+        url: overrideUrl,
+      });
+      return;
+    }
+
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const activeUrl = tabs[0]?.url;
+      if (!activeUrl) return;
+
+      refreshUrlRef.current = activeUrl;
+      chrome.runtime.sendMessage({
+        type: "REFRESH_PHISHING_REPORT",
+        url: activeUrl,
+      });
+    });
+  }, []);
+
+  const applyReport = useCallback((report: PhishingReportMessage) => {
+    setScore(report.score);
+    setDetails({
+      vt: report.vt,
+      openphish: report.openphish,
+      url: report.url,
+    });
+    refreshUrlRef.current = report.rawUrl ?? null;
+  }, []);
 
   useEffect(() => {
-    const requestRefresh = () => {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const activeUrl = tabs[0]?.url;
-        if (!activeUrl) return;
-
-        chrome.runtime.sendMessage({
-          type: "REFRESH_PHISHING_REPORT",
-          url: activeUrl,
-        });
-      });
-    };
-
     chrome.storage.local.get(
-      ["lastScore", "lastVT", "lastOpenPhish", "lastUrl"],
+      [
+        CONTEXT_SCAN_STORAGE_KEY,
+        "lastScore",
+        "lastVT",
+        "lastOpenPhish",
+        "lastUrl",
+        "lastRawUrl",
+      ],
       (result) => {
+        const contextScan = result[
+          CONTEXT_SCAN_STORAGE_KEY
+        ] as ContextMenuScanState | undefined;
+
+        if (
+          contextScan &&
+          Date.now() - contextScan.createdAt <= CONTEXT_SCAN_TTL_MS
+        ) {
+          applyReport(contextScan.payload);
+          refreshUrlRef.current = contextScan.rawUrl;
+          chrome.storage.local.remove(CONTEXT_SCAN_STORAGE_KEY);
+          return;
+        }
+
+        if (contextScan) {
+          chrome.storage.local.remove(CONTEXT_SCAN_STORAGE_KEY);
+        }
+
         if (result.lastScore !== undefined) {
           setScore(result.lastScore);
           setDetails({
@@ -56,35 +111,40 @@ export const Popup = () => {
             openphish: result.lastOpenPhish,
             url: result.lastUrl,
           });
+          refreshUrlRef.current =
+            typeof result.lastRawUrl === "string" ? result.lastRawUrl : null;
         }
+
+        requestRefresh();
       }
     );
 
-    requestRefresh();
-
     const handleMessage = (message: PhishingReportMessage) => {
       if (message.type === "PHISHING_REPORT") {
-        setScore(message.score);
-        setDetails({
-          vt: message.vt,
-          openphish: message.openphish,
-          url: message.url,
-        });
+        applyReport(message);
       }
     };
 
     chrome.runtime.onMessage.addListener(handleMessage);
-    const refreshInterval = window.setInterval(() => {
-      if (details?.vt?.status === "pending") {
-        requestRefresh();
-      }
-    }, 10000);
 
     return () => {
       chrome.runtime.onMessage.removeListener(handleMessage);
+    };
+  }, [applyReport, requestRefresh]);
+
+  useEffect(() => {
+    if (details?.vt?.status !== "pending") {
+      return;
+    }
+
+    const refreshInterval = window.setInterval(() => {
+      requestRefresh(refreshUrlRef.current);
+    }, 10000);
+
+    return () => {
       window.clearInterval(refreshInterval);
     };
-  }, [details?.vt?.status]);
+  }, [details?.vt?.status, requestRefresh]);
 
   const getMessage = (currentScore: number, currentDetails: PopupDetails | null) => {
     if (!currentDetails) {
